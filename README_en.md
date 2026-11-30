@@ -69,6 +69,26 @@ $ tree ./out
 - **Dry-run preview**: `--dry-run` prints what would be produced, without touching disk
 - **Pure Rust, zero runtime deps**: single 1.4 MB static binary, no ffmpeg needed
 
+## Windows desktop app
+
+Run the following command from the repository root with Rust 1.95 or later and the Windows MSVC toolchain.
+
+```powershell
+cargo run -p ncm2mp3-gui
+```
+
+Drag in `.ncm` files or folders and start the batch. By default, the app saves each track alongside its source. You can choose one output folder for the entire batch or restore the default. Enable subfolder scanning before adding a folder to include its contents recursively. The app preserves the original audio format and skips existing output files.
+
+Enable the option to keep both files to add a number to the new file's name. Use the result row to open an audio file or select it in File Explorer. Stopping a batch lets the current file finish and leaves the rest in the queue. The app remembers your subfolder preference and the last manually selected folder for browsing.
+
+Build the portable Windows x64 executable in PowerShell.
+
+```powershell
+cargo --config "target.x86_64-pc-windows-msvc.rustflags=['-C', 'target-feature=+crt-static']" build --release --locked --target x86_64-pc-windows-msvc -p ncm2mp3-gui
+```
+
+Copy `target/x86_64-pc-windows-msvc/release/ncm2mp3-gui.exe` to a Windows 10 or Windows 11 x64 computer and open it from File Explorer. The executable includes the Visual C++ runtime and stores preferences in the current user's configuration directory. The desktop interface is in Chinese.
+
 ## Install
 
 ### Via cargo (cross-platform, requires the Rust toolchain)

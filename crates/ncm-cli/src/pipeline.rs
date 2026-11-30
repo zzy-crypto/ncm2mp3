@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,10 +15,11 @@ use console::style;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ncm_core::{AudioFormat, Cover, CoverMime, NcmDecoder, NcmHeaders};
 use rayon::prelude::*;
+use tempfile::Builder;
 use walkdir::WalkDir;
 
 use crate::cli::{Cli, ConflictStrategy};
-use crate::i18n::t;
+use crate::i18n::{t, Strings};
 use crate::{tagger, template};
 
 /// Final per-run tallies surfaced to `main.rs` for the summary line.
@@ -71,7 +72,7 @@ pub fn run(args: &Cli) -> Result<RunSummary> {
         files
             .par_iter()
             .for_each(|input| match process_one(input, args) {
-                Ok(Outcome::Written { path, format }) => {
+                Ok(Outcome::Written { path, format, .. }) => {
                     ok.fetch_add(1, Ordering::Relaxed);
                     if let Ok(mut map) = by_format.lock() {
                         *map.entry(format).or_insert(0) += 1;
@@ -85,7 +86,12 @@ pub fn run(args: &Cli) -> Result<RunSummary> {
                 }
                 Ok(Outcome::Skipped(reason)) => {
                     skipped.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("{} {}  ({reason})", style("·").yellow(), input.display());
+                    eprintln!(
+                        "{} {}  ({})",
+                        style("·").yellow(),
+                        input.display(),
+                        reason.message(t())
+                    );
                 }
                 Ok(Outcome::DryRun(path)) => {
                     ok.fetch_add(1, Ordering::Relaxed);
@@ -132,12 +138,12 @@ fn collect_inputs(args: &Cli) -> Result<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = Vec::new();
 
     if let Some(input) = args.input.as_deref() {
-        files.extend(collect_from_path(input, args.recursive)?);
+        files.extend(collect_from_path(input, args.recursive, t())?);
     }
 
     if let Some(list) = args.from_file.as_deref() {
         for path in read_file_list(list)? {
-            files.extend(collect_from_path(&path, args.recursive)?);
+            files.extend(collect_from_path(&path, args.recursive, t())?);
         }
     }
 
@@ -172,11 +178,16 @@ fn build_excluder(patterns: &[String]) -> Result<GlobSet> {
 /// returned as-is (regardless of extension, so the user can force a specific
 /// file even without `.ncm` suffix); a directory is walked with optional
 /// recursion, keeping only `.ncm` files.
-fn collect_from_path(input: &Path, recursive: bool) -> Result<Vec<PathBuf>> {
+pub(crate) fn collect_from_path(
+    input: &Path,
+    recursive: bool,
+    strings: &Strings,
+) -> Result<Vec<PathBuf>> {
     if !input.exists() {
         bail!(
             "{}",
-            t().msg_input_missing
+            strings
+                .msg_input_missing
                 .replace("{path}", &input.display().to_string())
         );
     }
@@ -231,12 +242,72 @@ pub(crate) enum Outcome {
     Written {
         path: PathBuf,
         format: AudioFormat,
+        tag_warning: Option<anyhow::Error>,
     },
     DryRun(PathBuf),
-    Skipped(String),
+    Skipped(SkipReason),
+}
+
+pub(crate) enum SkipReason {
+    Existing(PathBuf),
+    Format(AudioFormat),
+}
+
+impl SkipReason {
+    pub(crate) fn message(&self, strings: &Strings) -> String {
+        match self {
+            Self::Existing(path) => strings
+                .msg_skipped_exists
+                .replace("{path}", &path.display().to_string()),
+            Self::Format(format) => strings.msg_skipped_fmt.replace("{fmt}", format.extension()),
+        }
+    }
+}
+
+pub(crate) struct FileOptions<'a> {
+    pub output: Option<&'a Path>,
+    pub template: Option<&'a str>,
+    pub format: &'a [String],
+    pub no_tag: bool,
+    pub folder: bool,
+    pub on_conflict: ConflictStrategy,
+    pub dry_run: bool,
+    pub strings: &'a Strings,
+}
+
+impl<'a> From<&'a Cli> for FileOptions<'a> {
+    fn from(args: &'a Cli) -> Self {
+        Self {
+            output: args.output.as_deref(),
+            template: args.template.as_deref(),
+            format: &args.format,
+            no_tag: args.no_tag,
+            folder: args.folder,
+            on_conflict: args.on_conflict,
+            dry_run: args.dry_run,
+            strings: t(),
+        }
+    }
 }
 
 pub(crate) fn process_one(input: &Path, args: &Cli) -> Result<Outcome> {
+    let outcome = process_file(input, &args.into())?;
+    if let Outcome::Written {
+        path,
+        tag_warning: Some(error),
+        ..
+    } = &outcome
+    {
+        log::warn!(
+            "{}: {error:#}",
+            t().msg_tagging_failed
+                .replace("{path}", &path.display().to_string())
+        );
+    }
+    Ok(outcome)
+}
+
+pub(crate) fn process_file(input: &Path, args: &FileOptions<'_>) -> Result<Outcome> {
     let (mut decoder, headers) =
         NcmDecoder::open(input).with_context(|| format!("failed to parse {}", input.display()))?;
 
@@ -244,31 +315,23 @@ pub(crate) fn process_one(input: &Path, args: &Cli) -> Result<Outcome> {
     // name noise `.mp3`. If the decrypted head matches no audio signature,
     // fail before writing anything rather than reporting a bogus success.
     if headers.detected_format == AudioFormat::Unknown {
-        bail!("{}", t().err_unrecognized_audio);
+        bail!("{}", args.strings.err_unrecognized_audio);
     }
 
     let format = headers.effective_format();
 
-    if !args.format.is_empty() && !format_matches(&args.format, format) {
-        return Ok(Outcome::Skipped(
-            t().msg_skipped_fmt
-                .replace("{fmt}", format.extension())
-                .to_string(),
-        ));
+    if !args.format.is_empty() && !format_matches(args.format, format) {
+        return Ok(Outcome::Skipped(SkipReason::Format(format)));
     }
 
     let planned = build_output_path(input, args, &headers, format)?;
 
     // Resolve conflict strategy to a concrete target path — or bail out as
     // a "skipped" Outcome when policy says to leave the existing file alone.
-    let out_path = match resolve_conflict(&planned, args.on_conflict)? {
+    let mut out_path = match resolve_conflict(&planned, args.on_conflict, args.strings)? {
         ConflictOutcome::Write(p) => p,
         ConflictOutcome::Skip => {
-            return Ok(Outcome::Skipped(
-                t().msg_skipped_exists
-                    .replace("{path}", &planned.display().to_string())
-                    .to_string(),
-            ));
+            return Ok(Outcome::Skipped(SkipReason::Existing(planned)));
         }
     };
 
@@ -276,27 +339,85 @@ pub(crate) fn process_one(input: &Path, args: &Cli) -> Result<Outcome> {
         return Ok(Outcome::DryRun(out_path));
     }
 
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
+    let parent = out_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
 
+    // Non-overwriting conversions publish only a complete file. Keep the real
+    // extension on the temporary path so the tag writer can identify the format.
+    let mut temporary = if args.on_conflict == ConflictStrategy::Overwrite {
+        None
+    } else {
+        // tempfile uses Win32 directly when publishing; a canonical Windows
+        // directory also gives it a verbatim path for long output names.
+        #[cfg(windows)]
+        let parent = &fs::canonicalize(parent)
+            .with_context(|| format!("failed to resolve {}", parent.display()))?;
+        let suffix = format!(".{}", format.extension());
+        let mut builder = Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o666));
+        }
+        Some(
+            builder
+                .prefix(".ncm2mp3-")
+                .suffix(&suffix)
+                .tempfile_in(parent)
+                .with_context(|| {
+                    format!("failed to create temporary output in {}", parent.display())
+                })?,
+        )
+    };
     {
-        let file = File::create(&out_path)
-            .with_context(|| format!("failed to create {}", out_path.display()))?;
+        let mut output;
+        let file = match temporary.as_mut() {
+            Some(file) => file.as_file_mut(),
+            None => {
+                output = File::create(&out_path)
+                    .with_context(|| format!("failed to create {}", out_path.display()))?;
+                &mut output
+            }
+        };
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         decoder
             .decode_to_writer(&mut writer)
             .with_context(|| format!("failed to decrypt {}", input.display()))?;
+        writer
+            .flush()
+            .with_context(|| format!("failed to finish writing {}", out_path.display()))?;
     }
 
-    if !args.no_tag {
-        if let Err(e) = tagger::write_tags(&out_path, &headers.metadata, headers.cover.as_ref()) {
-            log::warn!(
-                "{}: {e:#}",
-                t().msg_tagging_failed
-                    .replace("{path}", &out_path.display().to_string())
-            );
+    let tag_path = temporary
+        .as_ref()
+        .map_or(out_path.as_path(), |file| file.path());
+    let tag_warning = if args.no_tag {
+        None
+    } else {
+        tagger::write_tags(tag_path, &headers.metadata, headers.cover.as_ref()).err()
+    };
+
+    if let Some(mut temporary) = temporary {
+        loop {
+            let name = out_path.file_name().context("output has no file name")?;
+            let target = temporary.path().with_file_name(name);
+            match temporary.persist_noclobber(&target) {
+                Ok(_) => break,
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    if args.on_conflict == ConflictStrategy::Skip {
+                        return Ok(Outcome::Skipped(SkipReason::Existing(out_path)));
+                    }
+                    temporary = error.file;
+                    out_path = find_free_rename(&planned, args.strings)?;
+                }
+                Err(error) => {
+                    return Err(error.error)
+                        .with_context(|| format!("failed to save {}", out_path.display()))
+                }
+            }
         }
     }
 
@@ -314,6 +435,7 @@ pub(crate) fn process_one(input: &Path, args: &Cli) -> Result<Outcome> {
     Ok(Outcome::Written {
         path: out_path,
         format,
+        tag_warning,
     })
 }
 
@@ -325,19 +447,32 @@ enum ConflictOutcome {
 }
 
 /// Apply the user's [`ConflictStrategy`] to a planned output path.
-fn resolve_conflict(planned: &Path, strategy: ConflictStrategy) -> Result<ConflictOutcome> {
-    if !planned.exists() {
-        return Ok(ConflictOutcome::Write(planned.to_path_buf()));
+fn resolve_conflict(
+    planned: &Path,
+    strategy: ConflictStrategy,
+    strings: &Strings,
+) -> Result<ConflictOutcome> {
+    if strategy == ConflictStrategy::Overwrite || !path_is_taken(planned)? {
+        Ok(ConflictOutcome::Write(planned.to_path_buf()))
+    } else if strategy == ConflictStrategy::Skip {
+        Ok(ConflictOutcome::Skip)
+    } else {
+        find_free_rename(planned, strings).map(ConflictOutcome::Write)
     }
-    match strategy {
-        ConflictStrategy::Skip => Ok(ConflictOutcome::Skip),
-        ConflictStrategy::Overwrite => Ok(ConflictOutcome::Write(planned.to_path_buf())),
-        ConflictStrategy::Rename => find_free_rename(planned),
+}
+
+fn path_is_taken(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to check destination {}", path.display()))
+        }
     }
 }
 
 /// Probe `foo-1.ext`, `foo-2.ext`, … up to a reasonable ceiling.
-fn find_free_rename(planned: &Path) -> Result<ConflictOutcome> {
+fn find_free_rename(planned: &Path, strings: &Strings) -> Result<PathBuf> {
     let parent = planned.parent().unwrap_or_else(|| Path::new(""));
     let stem = planned
         .file_stem()
@@ -351,13 +486,14 @@ fn find_free_rename(planned: &Path) -> Result<ConflictOutcome> {
         } else {
             parent.join(format!("{stem}-{n}.{ext}"))
         };
-        if !candidate.exists() {
-            return Ok(ConflictOutcome::Write(candidate));
+        if !path_is_taken(&candidate)? {
+            return Ok(candidate);
         }
     }
     Err(anyhow!(
         "{}",
-        t().err_rename_exhausted
+        strings
+            .err_rename_exhausted
             .replace("{path}", &planned.display().to_string())
     ))
 }
@@ -386,22 +522,19 @@ fn format_matches(filter: &[String], format: AudioFormat) -> bool {
 
 fn build_output_path(
     input: &Path,
-    args: &Cli,
+    args: &FileOptions<'_>,
     headers: &NcmHeaders,
     format: AudioFormat,
 ) -> Result<PathBuf> {
-    let base = match &args.output {
-        Some(dir) => dir.clone(),
-        None => input
-            .parent()
-            .ok_or_else(|| anyhow!("{}", t().err_no_parent))?
-            .to_path_buf(),
-    };
+    let base = args
+        .output
+        .or_else(|| input.parent())
+        .ok_or_else(|| anyhow!("{}", args.strings.err_no_parent))?;
 
     let ext = format.extension();
-    let mut out = base;
+    let mut out = base.to_path_buf();
 
-    match &args.template {
+    match args.template {
         Some(tmpl) => {
             // Template drives naming: split on `/`\\` so the template can
             // carve subdirectories under the output base.
@@ -455,7 +588,6 @@ mod tests {
     use crate::cli::{ColorChoice, ConflictStrategy};
     use crate::i18n::Lang;
     use ncm_core::{NcmHeaders, NcmMetadata};
-    use std::io::Write;
 
     // ---- Test fixtures ---------------------------------------------------
 
@@ -643,7 +775,7 @@ song2.ncm
             ConflictStrategy::Overwrite,
             ConflictStrategy::Rename,
         ] {
-            let r = resolve_conflict(&p, strat).unwrap();
+            let r = resolve_conflict(&p, strat, t()).unwrap();
             assert!(matches!(r, ConflictOutcome::Write(ref w) if w == &p));
         }
     }
@@ -653,7 +785,7 @@ song2.ncm
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("song.mp3");
         std::fs::write(&p, b"existing").unwrap();
-        let r = resolve_conflict(&p, ConflictStrategy::Skip).unwrap();
+        let r = resolve_conflict(&p, ConflictStrategy::Skip, t()).unwrap();
         assert!(matches!(r, ConflictOutcome::Skip));
     }
 
@@ -662,7 +794,7 @@ song2.ncm
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("song.mp3");
         std::fs::write(&p, b"existing").unwrap();
-        let r = resolve_conflict(&p, ConflictStrategy::Overwrite).unwrap();
+        let r = resolve_conflict(&p, ConflictStrategy::Overwrite, t()).unwrap();
         assert!(matches!(r, ConflictOutcome::Write(ref w) if w == &p));
     }
 
@@ -671,7 +803,7 @@ song2.ncm
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("song.mp3");
         std::fs::write(&p, b"existing").unwrap();
-        let r = resolve_conflict(&p, ConflictStrategy::Rename).unwrap();
+        let r = resolve_conflict(&p, ConflictStrategy::Rename, t()).unwrap();
         match r {
             ConflictOutcome::Write(w) => {
                 assert_eq!(w.file_name().unwrap().to_str().unwrap(), "song-1.mp3");
@@ -689,7 +821,7 @@ song2.ncm
         for name in ["song.mp3", "song-1.mp3", "song-2.mp3"] {
             std::fs::write(dir.path().join(name), b"x").unwrap();
         }
-        let r = resolve_conflict(&p, ConflictStrategy::Rename).unwrap();
+        let r = resolve_conflict(&p, ConflictStrategy::Rename, t()).unwrap();
         match r {
             ConflictOutcome::Write(w) => {
                 assert_eq!(w.file_name().unwrap().to_str().unwrap(), "song-3.mp3");
@@ -713,8 +845,13 @@ song2.ncm
         let mut args = cli_default();
         args.output = Some(PathBuf::from("/out"));
         let h = fake_headers("mp3");
-        let p =
-            build_output_path(Path::new("/in/My Song.ncm"), &args, &h, AudioFormat::Mp3).unwrap();
+        let p = build_output_path(
+            Path::new("/in/My Song.ncm"),
+            &(&args).into(),
+            &h,
+            AudioFormat::Mp3,
+        )
+        .unwrap();
         assert_eq!(p, PathBuf::from("/out/My Song.mp3"));
     }
 
@@ -722,8 +859,13 @@ song2.ncm
     fn build_output_default_no_output_uses_input_parent() {
         let args = cli_default();
         let h = fake_headers("flac");
-        let p =
-            build_output_path(Path::new("/music/foo.ncm"), &args, &h, AudioFormat::Flac).unwrap();
+        let p = build_output_path(
+            Path::new("/music/foo.ncm"),
+            &(&args).into(),
+            &h,
+            AudioFormat::Flac,
+        )
+        .unwrap();
         assert_eq!(p, PathBuf::from("/music/foo.flac"));
     }
 
@@ -733,8 +875,13 @@ song2.ncm
         args.output = Some(PathBuf::from("/out"));
         args.template = Some("{artist}/{album}/{title}".into());
         let h = fake_headers("mp3");
-        let p =
-            build_output_path(Path::new("/in/whatever.ncm"), &args, &h, AudioFormat::Mp3).unwrap();
+        let p = build_output_path(
+            Path::new("/in/whatever.ncm"),
+            &(&args).into(),
+            &h,
+            AudioFormat::Mp3,
+        )
+        .unwrap();
         assert_eq!(p, PathBuf::from("/out/Artist/Album/song.mp3"));
     }
 
@@ -745,7 +892,13 @@ song2.ncm
         args.output = Some(PathBuf::from("/out"));
         args.folder = true;
         let h = fake_headers("mp3");
-        let p = build_output_path(Path::new("/in/Foo.ncm"), &args, &h, AudioFormat::Mp3).unwrap();
+        let p = build_output_path(
+            Path::new("/in/Foo.ncm"),
+            &(&args).into(),
+            &h,
+            AudioFormat::Mp3,
+        )
+        .unwrap();
         assert_eq!(p, PathBuf::from("/out/Foo/Foo.mp3"));
     }
 
@@ -758,8 +911,13 @@ song2.ncm
         args.template = Some("{artist}/{title}".into());
         args.folder = true;
         let h = fake_headers("mp3");
-        let p =
-            build_output_path(Path::new("/in/whatever.ncm"), &args, &h, AudioFormat::Mp3).unwrap();
+        let p = build_output_path(
+            Path::new("/in/whatever.ncm"),
+            &(&args).into(),
+            &h,
+            AudioFormat::Mp3,
+        )
+        .unwrap();
         assert_eq!(p, PathBuf::from("/out/Artist/song/song.mp3"));
     }
 
@@ -770,7 +928,13 @@ song2.ncm
         let mut args = cli_default();
         args.output = Some(PathBuf::from("/out"));
         let h = fake_headers("mp3");
-        let p = build_output_path(Path::new("/in/song.ncm"), &args, &h, AudioFormat::Flac).unwrap();
+        let p = build_output_path(
+            Path::new("/in/song.ncm"),
+            &(&args).into(),
+            &h,
+            AudioFormat::Flac,
+        )
+        .unwrap();
         assert_eq!(p, PathBuf::from("/out/song.flac"));
     }
 
@@ -786,7 +950,8 @@ song2.ncm
         let mut args = cli_default();
         args.output = Some(PathBuf::from("/out"));
         let h = fake_headers("mp3");
-        let p = build_output_path(Path::new("/in/.ncm"), &args, &h, AudioFormat::Mp3).unwrap();
+        let p = build_output_path(Path::new("/in/.ncm"), &(&args).into(), &h, AudioFormat::Mp3)
+            .unwrap();
         assert_eq!(p.file_name().unwrap().to_str().unwrap(), ".ncm.mp3");
     }
 
@@ -799,7 +964,7 @@ song2.ncm
         let h = fake_headers("flac");
         let p = build_output_path(
             Path::new("/in/artist - song name . xxx.ncm"),
-            &args,
+            &(&args).into(),
             &h,
             AudioFormat::Flac,
         )
@@ -814,8 +979,13 @@ song2.ncm
         args.template = Some("{artist} - {title}".into());
         let mut h = fake_headers("mp3");
         h.metadata.title = "Mr. Brightside".into();
-        let p =
-            build_output_path(Path::new("/in/whatever.ncm"), &args, &h, AudioFormat::Mp3).unwrap();
+        let p = build_output_path(
+            Path::new("/in/whatever.ncm"),
+            &(&args).into(),
+            &h,
+            AudioFormat::Mp3,
+        )
+        .unwrap();
         assert_eq!(p, PathBuf::from("/out/Artist - Mr. Brightside.mp3"));
     }
 
@@ -825,8 +995,13 @@ song2.ncm
         args.output = Some(PathBuf::from("/out"));
         args.folder = true;
         let h = fake_headers("mp3");
-        let p =
-            build_output_path(Path::new("/in/Vol. 1.ncm"), &args, &h, AudioFormat::Mp3).unwrap();
+        let p = build_output_path(
+            Path::new("/in/Vol. 1.ncm"),
+            &(&args).into(),
+            &h,
+            AudioFormat::Mp3,
+        )
+        .unwrap();
         assert_eq!(p, PathBuf::from("/out/Vol. 1/Vol. 1.mp3"));
     }
 
@@ -873,7 +1048,7 @@ song2.ncm
         args.no_tag = true;
 
         match process_one(&input, &args).unwrap() {
-            Outcome::Written { path, format } => {
+            Outcome::Written { path, format, .. } => {
                 assert_eq!(path, dir.path().join("artist - song name . xxx.mp3"));
                 assert_eq!(format, AudioFormat::Mp3);
                 assert_eq!(std::fs::read(&path).unwrap(), audio);
@@ -898,6 +1073,141 @@ song2.ncm
             .expect("unrecognized audio must be an error");
         assert_eq!(err.to_string(), t().err_unrecognized_audio);
         assert!(!out_dir.exists(), "nothing should be written");
+    }
+
+    #[test]
+    fn desktop_import_finds_files_by_depth_and_extension() {
+        use crate::desktop::find_files;
+
+        let dir = tempfile::tempdir().unwrap();
+        let direct = dir.path().join("歌曲.NCM");
+        let nested_dir = dir.path().join("专辑");
+        let nested = nested_dir.join("另一首.ncm");
+        let other = dir.path().join("说明.txt");
+        fs::create_dir(&nested_dir).unwrap();
+        for file in [&direct, &nested, &other] {
+            fs::write(file, []).unwrap();
+        }
+
+        assert_eq!(find_files(dir.path(), false).unwrap(), vec![direct.clone()]);
+        let found = find_files(dir.path(), true).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found.contains(&direct) && found.contains(&nested));
+        assert!(find_files(&other, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn desktop_concurrent_conversions_keep_the_first_complete_output() {
+        use crate::desktop::{convert_file, ExistingFile, FileResult};
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let output = dir.path().join("音频输出");
+        for path in [&a, &b, &output] {
+            fs::create_dir(path).unwrap();
+        }
+        let a = a.join("同名.测试.ncm");
+        let b = b.join("同名.测试.ncm");
+        let mut first_audio = vec![0x11; 512 * 1024];
+        let mut second_audio = vec![0x22; 512 * 1024];
+        for audio in [&mut first_audio, &mut second_audio] {
+            audio[..10].copy_from_slice(b"ID3\x04\x00\x00\x00\x00\x00\x00");
+        }
+        write_ncm(&a, &first_audio);
+        write_ncm(&b, &second_audio);
+        let barrier = Barrier::new(2);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                convert_file(&a, Some(&output), ExistingFile::Skip).unwrap()
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                convert_file(&b, Some(&output), ExistingFile::Skip).unwrap()
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+
+        let (path, skipped, audio) = match (first, second) {
+            (FileResult::Written { path, .. }, FileResult::Skipped(skipped)) => {
+                (path, skipped, first_audio)
+            }
+            (FileResult::Skipped(skipped), FileResult::Written { path, .. }) => {
+                (path, skipped, second_audio)
+            }
+            _ => panic!("exactly one conversion must write the destination"),
+        };
+        assert_eq!(path, output.join("同名.测试.mp3"));
+        assert_eq!(skipped, path);
+        assert_eq!(fs::read(&path).unwrap(), audio);
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn desktop_conversion_defaults_to_each_source_directory() {
+        use crate::desktop::{convert_file, ExistingFile, FileResult};
+
+        let dir = tempfile::tempdir().unwrap();
+        for album in ["专辑一", "专辑二"] {
+            let source = dir.path().join(album);
+            fs::create_dir(&source).unwrap();
+            let input = source.join("同名.ncm");
+            write_ncm(&input, b"ID3\x04\x00\x00\x00\x00\x00\x00 test audio");
+
+            let FileResult::Written { path, .. } =
+                convert_file(&input, None, ExistingFile::Skip).unwrap()
+            else {
+                panic!("expected audio alongside the input");
+            };
+            assert_eq!(path, source.join("同名.mp3"));
+            assert!(path.is_file());
+        }
+    }
+
+    #[test]
+    fn desktop_rename_keeps_existing_audio() {
+        use crate::desktop::{convert_file, ExistingFile, FileResult};
+
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("歌名.ncm");
+        let original = dir.path().join("歌名.mp3");
+        write_ncm(&input, b"ID3\x04\x00\x00\x00\x00\x00\x00 test audio");
+        fs::write(&original, b"existing audio").unwrap();
+
+        let FileResult::Written { path, .. } =
+            convert_file(&input, None, ExistingFile::Rename).unwrap()
+        else {
+            panic!("expected the converted file to get a new name");
+        };
+        assert_eq!(path, dir.path().join("歌名-1.mp3"));
+        assert!(path.is_file());
+        assert_eq!(fs::read(original).unwrap(), b"existing audio");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_conversion_can_publish_to_a_long_windows_path() {
+        use crate::desktop::{convert_file, ExistingFile, FileResult};
+
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("song.ncm");
+        write_ncm(&input, b"ID3\x04\x00\x00\x00\x00\x00\x00 test audio");
+        let output = dir
+            .path()
+            .join("a".repeat(110))
+            .join("b".repeat(110))
+            .join("c".repeat(110));
+
+        let FileResult::Written { path, .. } =
+            convert_file(&input, Some(&output), ExistingFile::Skip).unwrap()
+        else {
+            panic!("expected the new destination to be written");
+        };
+        assert_eq!(path, output.join("song.mp3"));
+        assert!(path.is_file());
     }
 
     // ---- write_cover_next_to ---------------------------------------------

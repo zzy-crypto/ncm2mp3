@@ -93,7 +93,12 @@ fn handle_file(path: &Path, cli: &Cli) {
             );
         }
         Ok(Outcome::Skipped(reason)) => {
-            eprintln!("{} {}  ({reason})", style("·").yellow(), path.display());
+            eprintln!(
+                "{} {}  ({})",
+                style("·").yellow(),
+                path.display(),
+                reason.message(t())
+            );
         }
         Ok(Outcome::DryRun(_)) => {
             // Watch mode doesn't set dry_run, so this shouldn't fire —

@@ -69,6 +69,26 @@ $ tree ./out
 - **干跑预览**：`--dry-run` 只预览将产生的输出，不写盘
 - **纯 Rust + 零外部依赖**：一个 1.4 MB 的静态可执行文件，无需 ffmpeg 或其他工具
 
+## Windows 图形界面
+
+用 Rust 1.95 或更新版本的 Windows MSVC 工具链，在仓库根目录运行下面的命令。
+
+```powershell
+cargo run -p ncm2mp3-gui
+```
+
+拖入 `.ncm` 文件或文件夹，点击「开始转换」。音频默认保存到各源文件所在的文件夹。点击「选择目录」可为整批指定同一个输出目录，点击「恢复默认」可改回原位保存。如需包含子目录，先勾选「扫描子文件夹」再添加。输出保留原始音频格式，同名文件默认跳过。
+
+勾选「同名时保留两份」可为新文件自动加编号。点击结果行里的「打开音频」或「定位」，可播放音频或在资源管理器中选中文件。「停止」会等当前文件处理完，剩余项目留在队列里。软件会记住子文件夹扫描选项和上次手选的目录，供下次浏览时使用。
+
+在 PowerShell 中用下面的命令构建 Windows x64 单文件便携版。
+
+```powershell
+cargo --config "target.x86_64-pc-windows-msvc.rustflags=['-C', 'target-feature=+crt-static']" build --release --locked --target x86_64-pc-windows-msvc -p ncm2mp3-gui
+```
+
+便携版位于 `target/x86_64-pc-windows-msvc/release/ncm2mp3-gui.exe`。在 Windows 10 或 Windows 11 x64 上复制这一个 EXE 即可运行。VC++ 运行库已链接进 EXE，设置由程序保存在当前用户的配置目录。
+
 ## 安装
 
 ### 通过 cargo 安装（跨平台，需要 Rust 工具链）

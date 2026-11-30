@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/ncm-core", "crates/ncm-cli"]
+members = ["crates/ncm-core", "crates/ncm-cli", "crates/ncm-gui"]
+default-members = ["crates/ncm-core", "crates/ncm-cli"]
 resolver = "2"
 
 [workspace.package]
