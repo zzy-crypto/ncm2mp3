@@ -87,7 +87,7 @@ Build the portable Windows x64 executable in PowerShell.
 cargo --config "target.x86_64-pc-windows-msvc.rustflags=['-C', 'target-feature=+crt-static']" build --release --locked --target x86_64-pc-windows-msvc -p ncm2mp3-gui
 ```
 
-Copy `target/x86_64-pc-windows-msvc/release/ncm2mp3-gui.exe` to a Windows 10 or Windows 11 x64 computer and open it from File Explorer. The executable includes the Visual C++ runtime and stores preferences in the current user's configuration directory. The desktop interface is in Chinese.
+Copy `target/x86_64-pc-windows-msvc/release/ncm2mp3-gui.exe` to a Windows 10 or Windows 11 x64 computer with a working OpenGL graphics driver and open it from File Explorer. The executable includes the Visual C++ runtime and stores preferences in the current user's configuration directory. The desktop interface is in Chinese.
 
 ## Install
 

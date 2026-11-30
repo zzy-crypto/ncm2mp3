@@ -8,6 +8,8 @@ mod queue;
 mod settings;
 #[cfg(windows)]
 mod shell;
+#[cfg(windows)]
+mod theme;
 
 #[cfg(windows)]
 fn main() -> eframe::Result {

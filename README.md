@@ -87,7 +87,7 @@ cargo run -p ncm2mp3-gui
 cargo --config "target.x86_64-pc-windows-msvc.rustflags=['-C', 'target-feature=+crt-static']" build --release --locked --target x86_64-pc-windows-msvc -p ncm2mp3-gui
 ```
 
-便携版位于 `target/x86_64-pc-windows-msvc/release/ncm2mp3-gui.exe`。在 Windows 10 或 Windows 11 x64 上复制这一个 EXE 即可运行。VC++ 运行库已链接进 EXE，设置由程序保存在当前用户的配置目录。
+便携版位于 `target/x86_64-pc-windows-msvc/release/ncm2mp3-gui.exe`。在配备可用 OpenGL 显卡驱动的 Windows 10 或 Windows 11 x64 上，复制这一个 EXE 即可运行。VC++ 运行库已链接进 EXE，设置由程序保存在当前用户的配置目录。
 
 ## 安装
 

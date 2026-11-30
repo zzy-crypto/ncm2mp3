@@ -10,7 +10,7 @@ rust-version = "1.95"
 embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "wgpu"] }
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts"] }
 image = { version = "0.25", default-features = false, features = ["ico"] }
 ncm2mp3 = { path = "../ncm-cli" }
 rfd = { version = "0.17.2", default-features = false }
